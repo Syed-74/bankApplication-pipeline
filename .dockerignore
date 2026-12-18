@@ -1,0 +1,16 @@
+.git
+.github
+.mvn
+.env
+.env.*
+target
+*.log
+*.md
+Dockerfile
+.dockerignore
+ds.yml
+sonar-project.properties
+fs-report*
+gitleaks-report*
+.idea
+.vscode

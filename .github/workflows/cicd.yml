@@ -1,0 +1,187 @@
+name: CICD Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  compile:
+    runs-on: self-hosted
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+        cache: maven
+    - name: Compile with Maven
+      run: mvn -B compile
+
+  security-check:
+    runs-on: self-hosted
+    needs: compile
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Install Trivy (if missing)
+      run: |
+        if ! command -v trivy >/dev/null 2>&1; then
+          sudo apt-get update -y
+          sudo apt-get install -y wget gnupg lsb-release
+          wget -qO- https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo gpg --dearmor -o /usr/share/keyrings/trivy.gpg
+          echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | sudo tee /etc/apt/sources.list.d/trivy.list
+          sudo apt-get update -y
+          sudo apt-get install -y trivy
+        fi
+
+    - name: Trivy FS Scan
+      run: |
+        trivy fs --scanners vuln,misconfig --severity HIGH,CRITICAL --format json -o fs-report.json .
+        trivy fs --scanners vuln,misconfig --severity HIGH,CRITICAL --format table .
+
+    - name: Install Gitleaks (if missing)
+      run: |
+        if ! command -v gitleaks >/dev/null 2>&1; then
+          GITLEAKS_VERSION="8.21.2"
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o gitleaks.tar.gz
+          sudo tar -xzf gitleaks.tar.gz -C /usr/local/bin gitleaks
+          rm -f gitleaks.tar.gz
+        fi
+
+    - name: Gitleaks Secret Scan
+      run: gitleaks detect --source . --report-format json --report-path gitleaks-report.json
+
+    - name: Upload Security Reports
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: security-reports
+        path: |
+          fs-report.json
+          gitleaks-report.json
+        if-no-files-found: ignore
+
+  test:
+    runs-on: self-hosted
+    needs: security-check
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+        cache: maven
+    - name: Run Unit Tests
+      run: mvn -B test
+
+  build_project_and_sonar_scan:
+    runs-on: self-hosted
+    needs: test
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+        cache: maven
+    - name: Build & Package Project
+      run: mvn -B clean verify
+    - name: Upload JAR artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: app-jar
+        path: target/bankapp-*.jar
+    - name: SonarQube Scan
+      uses: SonarSource/sonarqube-scan-action@v5.0.0
+      env:
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+    - name: SonarQube Quality Gate check
+      id: sonarqube-quality-gate-check
+      uses: sonarsource/sonarqube-quality-gate-action@master
+      with:
+        pollingTimeoutSec: 600
+      env:
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+  build_and_push_docker_image:
+    runs-on: self-hosted
+    needs: build_project_and_sonar_scan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+    - uses: actions/checkout@v4
+    - name: Login to Docker Hub
+      uses: docker/login-action@v3
+      with:
+        username: ${{ vars.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+    - name: Set up QEMU
+      uses: docker/setup-qemu-action@v3
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+    - name: Build and Push Docker image
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        push: true
+        file: ./Dockerfile
+        tags: |
+          ${{ vars.DOCKERHUB_USERNAME }}/bankapp:${{ github.sha }}
+          ${{ vars.DOCKERHUB_USERNAME }}/bankapp:latest
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+  deploy_to_kubernetes:
+    runs-on: self-hosted
+    needs: build_and_push_docker_image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v4
+    - name: Install AWS CLI (if missing)
+      run: |
+        if ! command -v aws >/dev/null 2>&1; then
+          curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+          unzip -q awscliv2.zip
+          sudo ./aws/install
+          rm -rf aws awscliv2.zip
+        fi
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ap-south-1
+    - name: Set up kubectl
+      uses: azure/setup-kubectl@v4
+      with:
+        version: latest
+    - name: Configure kubeconfig
+      run: |
+        mkdir -p "$HOME/.kube"
+        printf '%s\n' "${{ secrets.EKS_KUBECONFIG }}" > "$HOME/.kube/config"
+        chmod 600 "$HOME/.kube/config"
+    - name: Create MongoDB Secret
+      run: |
+        kubectl create secret generic mongodb-secret \
+          --from-literal=uri="${{ secrets.MONGO_URI }}" \
+          --dry-run=client -o yaml | kubectl apply -f -
+    - name: Deploy to EKS
+      run: |
+        sed -i "s|adijaiswal/bankapp:latest|${{ vars.DOCKERHUB_USERNAME }}/bankapp:${{ github.sha }}|g" ds.yml
+        kubectl apply -f ds.yml
+        kubectl rollout status deployment/bankapp --timeout=180s
