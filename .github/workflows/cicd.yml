@@ -98,7 +98,7 @@ jobs:
           distribution: "temurin"
           cache: maven
       - name: Build & Package Project
-        run: mvn -B clean verify
+        run: mvn -B clean verify dependency:copy-dependencies -DoutputDirectory=target/sonar-libs
       - name: Upload JAR artifact
         uses: actions/upload-artifact@v4
         with:
