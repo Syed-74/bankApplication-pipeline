@@ -185,3 +185,11 @@ jobs:
           sed -i "s|adijaiswal/bankapp:latest|${{ vars.DOCKERHUB_USERNAME }}/bankapp:${{ github.sha }}|g" ds.yml
           kubectl apply -f ds.yml
           kubectl rollout status deployment/bankapp --timeout=180s
+      - name: Debug Rollout Failure
+        if: failure()
+        run: |
+          kubectl get nodes -o wide
+          kubectl get pods -l app=bankapp -o wide
+          kubectl describe pods -l app=bankapp
+          kubectl get events --sort-by=.lastTimestamp | tail -n 20
+          kubectl logs -l app=bankapp --all-containers --tail=100 || true
