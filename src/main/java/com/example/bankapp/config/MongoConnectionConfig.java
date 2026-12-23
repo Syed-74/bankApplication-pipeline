@@ -10,7 +10,8 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.data.mongodb.core.MongoTemplate;
 
 /**
- * Verifies MongoDB connectivity on application startup so misconfigurations fail fast.
+ * Verifies MongoDB connectivity on application startup so misconfigurations
+ * fail fast......................................................
  */
 @Configuration
 public class MongoConnectionConfig {
